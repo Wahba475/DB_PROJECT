@@ -74,7 +74,6 @@ public class Table implements Serializable
         if (!indexedColumns.contains(colName))
         {
             indexedColumns.add(colName);
-            this.trace.add("Bitmap index created on column: " + colName);
         }
     }
 

@@ -3,10 +3,11 @@ package DBMS;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 
 public class DBApp
 {
-    static int dataPageSize = 2;
+    public static int dataPageSize = 2;
 
     // =========================================================================
     // MS1 Methods
@@ -56,15 +57,13 @@ public class DBApp
     public static String getFullTrace(String tableName)
     {
         Table t = FileManager.loadTable(tableName);
-        String res = t.getFullTrace();
-        return res;
+        return t.getFullTrace();
     }
 
     public static String getLastTrace(String tableName)
     {
         Table t = FileManager.loadTable(tableName);
-        String res = t.getLastTrace();
-        return res;
+        return t.getLastTrace();
     }
 
     // =========================================================================
@@ -74,9 +73,11 @@ public class DBApp
     /**
      * Creates a bitmap index on the given column of the given table.
      * Scans all pages, builds value->bitstring mapping, and saves index to disk.
+     * Trace: "Index created for column: colName, execution time (mil):X"
      */
     public static void createBitMapIndex(String tableName, String colName)
     {
+        long startTime = System.currentTimeMillis();
         Table t = FileManager.loadTable(tableName);
 
         int colIdx = t.getColIndex(colName);
@@ -100,8 +101,10 @@ public class DBApp
         // Save the index
         FileManager.storeTableIndex(tableName, colName, bitmapIndex);
 
-        // Mark the column as indexed in the table
+        // Mark the column as indexed in the table and add trace
         t.addIndexedColumn(colName);
+        long stopTime = System.currentTimeMillis();
+        t.addTrace("Index created for column: " + colName + ", execution time (mil):" + (stopTime - startTime));
         FileManager.storeTable(tableName, t);
     }
 
@@ -151,73 +154,107 @@ public class DBApp
     }
 
     /**
-     * Indexed selection supporting 4 cases:
-     * Case 1: All condition columns are indexed -> use bitmap AND, then fetch records
-     * Case 2/3: Some condition columns are indexed -> use bitmap AND for indexed, then linear filter
-     * Case 4: No condition columns are indexed -> full linear scan
+     * Indexed selection supporting all cases.
+     *
+     * Trace format (from spec):
+     * All indexed:
+     *   "Select index condition:[cols]->[vals], Indexed columns: [sorted-indexed], Indexed selection count: X, Final count: Y, execution time (mil):Z"
+     * Some indexed:
+     *   "Select index condition:[cols]->[vals], Indexed columns: [sorted-indexed], Indexed selection count: X, Non Indexed: [sorted-non-indexed], Final count: Y, execution time (mil):Z"
+     * None indexed:
+     *   "Select index condition:[cols]->[vals], Non Indexed: [sorted-non-indexed], Final count: Y, execution time (mil):Z"
      */
     public static ArrayList<String[]> selectIndex(String tableName, String[] cols, String[] vals)
     {
+        long startTime = System.currentTimeMillis();
         Table t = FileManager.loadTable(tableName);
 
-        // Separate indexed and non-indexed columns
-        ArrayList<String> indexedCols = new ArrayList<String>();
-        ArrayList<String> nonIndexedCols = new ArrayList<String>();
-        ArrayList<String> indexedVals = new ArrayList<String>();
-        ArrayList<String> nonIndexedVals = new ArrayList<String>();
+        // Separate indexed and non-indexed columns (preserving input order for tracking)
+        ArrayList<String> indexedColsList = new ArrayList<String>();
+        ArrayList<String> indexedValsList = new ArrayList<String>();
+        ArrayList<String> nonIndexedColsList = new ArrayList<String>();
+        ArrayList<String> nonIndexedValsList = new ArrayList<String>();
 
         for (int i = 0; i < cols.length; i++)
         {
             if (t.isIndexed(cols[i]))
             {
-                indexedCols.add(cols[i]);
-                indexedVals.add(vals[i]);
+                indexedColsList.add(cols[i]);
+                indexedValsList.add(vals[i]);
             }
             else
             {
-                nonIndexedCols.add(cols[i]);
-                nonIndexedVals.add(vals[i]);
+                nonIndexedColsList.add(cols[i]);
+                nonIndexedValsList.add(vals[i]);
             }
         }
 
-        ArrayList<String[]> result;
+        // Sorted copies for trace output
+        ArrayList<String> sortedIndexedCols = new ArrayList<String>(indexedColsList);
+        Collections.sort(sortedIndexedCols);
 
-        boolean allIndexed = (indexedCols.size() == cols.length);
-        boolean noneIndexed = indexedCols.isEmpty();
+        ArrayList<String> sortedNonIndexedCols = new ArrayList<String>(nonIndexedColsList);
+        Collections.sort(sortedNonIndexedCols);
+
+        ArrayList<String[]> result;
+        String traceEntry;
+
+        boolean allIndexed = (indexedColsList.size() == cols.length);
+        boolean noneIndexed = indexedColsList.isEmpty();
 
         if (noneIndexed)
         {
-            // Case 4: Full linear scan
+            // Case: No indexed columns - full linear scan
             result = linearScan(t, tableName, cols, vals);
-            // Trace: NO "Indexed columns:", YES "Non Indexed:"
-            String traceEntry = "Select index, Non Indexed: " + Arrays.toString(cols)
-                    + ", Final count: " + result.size();
-            t.addTrace(traceEntry);
+            long stopTime = System.currentTimeMillis();
+
+            // Trace: "Select index condition:[cols]->[vals], Non Indexed: [sorted-cols], Final count: Y, execution time (mil):Z"
+            traceEntry = "Select index condition:" + Arrays.toString(cols)
+                    + "->" + Arrays.toString(vals)
+                    + ", Non Indexed: " + sortedNonIndexedCols.toString()
+                    + ", Final count: " + result.size()
+                    + ", execution time (mil):" + (stopTime - startTime);
         }
         else if (allIndexed)
         {
-            // Case 1: All indexed - use bitmap AND, NO "Non Indexed:"
-            result = bitmapSelect(t, tableName, indexedCols, indexedVals, null, null);
-            // Tests do Arrays.sort(ConditionColumns) then check trace contains sorted array
-            String[] sortedCols = cols.clone();
-            java.util.Arrays.sort(sortedCols);
-            String traceEntry = "Select index, Indexed columns: " + Arrays.toString(sortedCols)
-                    + ", Final count: " + result.size();
-            t.addTrace(traceEntry);
+            // Case: All indexed - use bitmap AND
+            result = bitmapSelect(t, tableName, indexedColsList, indexedValsList, null, null);
+            int indexedSelectionCount = result.size();
+            long stopTime = System.currentTimeMillis();
+
+            // Trace: "Select index condition:[cols]->[vals], Indexed columns: [sorted-indexed], Indexed selection count: X, Final count: Y, execution time (mil):Z"
+            traceEntry = "Select index condition:" + Arrays.toString(cols)
+                    + "->" + Arrays.toString(vals)
+                    + ", Indexed columns: " + sortedIndexedCols.toString()
+                    + ", Indexed selection count: " + indexedSelectionCount
+                    + ", Final count: " + result.size()
+                    + ", execution time (mil):" + (stopTime - startTime);
         }
         else
         {
-            // Case 2/3: Some indexed - bitmap AND for indexed, then linear filter
-            result = bitmapSelect(t, tableName, indexedCols, indexedVals,
-                    nonIndexedCols.toArray(new String[0]),
-                    nonIndexedVals.toArray(new String[0]));
-            // Trace: YES "Indexed columns:" (only indexed cols), YES "Non Indexed:" (all cols)
-            String traceEntry = "Select index, Indexed columns: " + indexedCols.toString()
-                    + ", Non Indexed: " + Arrays.toString(cols)
-                    + ", Final count: " + result.size();
-            t.addTrace(traceEntry);
+            // Case: Some indexed - bitmap AND for indexed, then linear filter for non-indexed
+            result = bitmapSelect(t, tableName, indexedColsList, indexedValsList,
+                    nonIndexedColsList.toArray(new String[0]),
+                    nonIndexedValsList.toArray(new String[0]));
+
+            // Indexed selection count = count after bitmap step (before linear filter)
+            // We re-run the bitmap step to get this count
+            ArrayList<String[]> bitmapOnly = bitmapSelect(t, tableName, indexedColsList, indexedValsList, null, null);
+            int indexedSelectionCount = bitmapOnly.size();
+
+            long stopTime = System.currentTimeMillis();
+
+            // Trace: "Select index condition:[cols]->[vals], Indexed columns: [sorted-indexed], Indexed selection count: X, Non Indexed: [sorted-non-indexed], Final count: Y, execution time (mil):Z"
+            traceEntry = "Select index condition:" + Arrays.toString(cols)
+                    + "->" + Arrays.toString(vals)
+                    + ", Indexed columns: " + sortedIndexedCols.toString()
+                    + ", Indexed selection count: " + indexedSelectionCount
+                    + ", Non Indexed: " + sortedNonIndexedCols.toString()
+                    + ", Final count: " + result.size()
+                    + ", execution time (mil):" + (stopTime - startTime);
         }
 
+        t.addTrace(traceEntry);
         FileManager.storeTable(tableName, t);
         return result;
     }
@@ -233,7 +270,6 @@ public class DBApp
     {
         // Build combined bitmap via AND
         String combinedBits = null;
-        int totalRecords = 0;
 
         for (int i = 0; i < indexedCols.size(); i++)
         {
@@ -241,7 +277,6 @@ public class DBApp
             if (bitmapIndex == null) continue;
 
             String bits = bitmapIndex.getBits(indexedVals.get(i));
-            totalRecords = bits.length();
 
             if (combinedBits == null)
             {
@@ -255,7 +290,6 @@ public class DBApp
 
         if (combinedBits == null || combinedBits.isEmpty())
         {
-            // No index found, return empty
             return new ArrayList<String[]>();
         }
 
@@ -357,23 +391,18 @@ public class DBApp
     }
 
     /**
-     * Validates the table by comparing the trace with actual pages on disk.
+     * Validates the table by detecting missing pages.
      * Returns list of records from missing pages.
+     * Trace: "Validating records: X records missing."
      */
     public static ArrayList<String[]> validateRecords(String tableName)
     {
         Table t = FileManager.loadTable(tableName);
 
         int pageCount = t.getPageCount();
-        int missingRecords = 0;
         ArrayList<String[]> missingList = new ArrayList<String[]>();
 
-        // Check each full page (not the last page if partial)
-        // The test deletes pages 0..pageCount-2 randomly
-        // We need to reconstruct expected records from the trace
-        // Strategy: use the trace to know what was inserted at each page position.
-
-        // Parse inserted records from trace to know which records belong to which page
+        // Get all records in order from the trace
         ArrayList<String[]> allRecordsInOrder = getInsertedRecordsFromTrace(t);
 
         // Check which pages are missing
@@ -388,13 +417,12 @@ public class DBApp
                 for (int j = startRecord; j < endRecord; j++)
                 {
                     missingList.add(allRecordsInOrder.get(j));
-                    missingRecords++;
                 }
             }
         }
 
-        // Update trace
-        t.addValidationTrace(missingRecords);
+        // Update trace - exact format from spec: "Validating records: X records missing."
+        t.addTrace("Validating records: " + missingList.size() + " records missing.");
         FileManager.storeTable(tableName, t);
 
         return missingList;
@@ -402,26 +430,23 @@ public class DBApp
 
     /**
      * Recovers missing records by restoring them to their original page positions.
-     * The missing list contains records in insertion order.
-     * We must figure out which page each record belongs to and restore the page.
+     * Trace: "Recovering X records in pages: [p1, p2, ...]."
      */
     public static void recoverRecords(String tableName, ArrayList<String[]> missing)
     {
+        Table t = FileManager.loadTable(tableName);
+
         if (missing == null || missing.isEmpty())
         {
-            Table t = FileManager.loadTable(tableName);
-            t.addRecoveryTrace(0, new ArrayList<Integer>());
+            t.addTrace("Recovering 0 records in pages: [].");
             FileManager.storeTable(tableName, t);
             return;
         }
-
-        Table t = FileManager.loadTable(tableName);
 
         // Get all records in order from the trace
         ArrayList<String[]> allRecords = getInsertedRecordsFromTrace(t);
 
         // Map pageNumber -> ordered list of records to put on that page
-        // For each missing record, find its global index in allRecords, then compute page
         java.util.TreeMap<Integer, ArrayList<String[]>> pageToRecords =
                 new java.util.TreeMap<Integer, ArrayList<String[]>>();
 
@@ -452,14 +477,12 @@ public class DBApp
         for (java.util.Map.Entry<Integer, ArrayList<String[]>> entry : pageToRecords.entrySet())
         {
             int pageNum = entry.getKey();
-            ArrayList<String[]> records = entry.getValue();
 
             // Only restore if page is actually missing
             Page existingPage = FileManager.loadTablePage(tableName, pageNum);
             if (existingPage == null)
             {
-                // Rebuild the full page: get ALL records for this page from allRecords
-                // (not just the ones in 'missing', in case only partial page was missing)
+                // Rebuild the full page from allRecords
                 Page newPage = new Page();
                 int startIdx = pageNum * dataPageSize;
                 int endIdx = Math.min(startIdx + dataPageSize, allRecords.size());
@@ -472,38 +495,28 @@ public class DBApp
             }
         }
 
-        // Add recovery trace
-        t.addRecoveryTrace(missing.size(), recoveredPages);
+        // Add recovery trace - exact format from spec: "Recovering X records in pages: [p1, p2, ...]."
+        t.addTrace("Recovering " + missing.size() + " records in pages: " + recoveredPages + ".");
         FileManager.storeTable(tableName, t);
     }
 
     /**
      * Parse the insertion trace to reconstruct all records in insertion order.
-     * Trace entries look like: "Inserted:[val1, val2, ...], at page number:N, ..."
+     * Trace entries look like: "Inserted: [val1, val2, ...], at page number:N, execution time (mil):X"
      */
     private static ArrayList<String[]> getInsertedRecordsFromTrace(Table t)
     {
-        // We need to read from the actual pages since the trace format is complex to parse.
-        // Better approach: use the Table's recordsCount and pageCount to know what to expect,
-        // and read actual pages that exist. But we need to know ALL records including those
-        // from missing pages.
-        //
-        // The ONLY reliable source is the trace.
-        // Trace format: "Inserted:[a0, b0, c0], at page number:0, execution time (mil):X"
-        //
-        // Let's parse the trace.
-
         ArrayList<String[]> records = new ArrayList<String[]>();
 
-        // Access the trace via getFullTrace and parse it line by line
         String fullTrace = t.getFullTrace();
         String[] lines = fullTrace.split("\n");
 
         for (String line : lines)
         {
+            line = line.trim();
             if (line.startsWith("Inserted:"))
             {
-                // Format: "Inserted:[val1, val2, ...], at page number:N, execution time (mil):X"
+                // Format: "Inserted: [val1, val2, ...], at page number:N, execution time (mil):X"
                 // Extract the array part: between first '[' and first ']'
                 int start = line.indexOf('[');
                 int end = line.indexOf(']');
@@ -525,7 +538,7 @@ public class DBApp
     }
 
     // =========================================================================
-    // Main (MS1 demo, kept for compatibility)
+    // Main (demo, kept for compatibility)
     // =========================================================================
 
     public static void main(String[] args) throws IOException
@@ -539,54 +552,27 @@ public class DBApp
         insert("student", r2);
         String[] r3 = {"3", "stud3", "CS", "2", "2.4"};
         insert("student", r3);
-        String[] r4 = {"4", "stud4", "DMET", "9", "1.2"};
+        createBitMapIndex("student", "gpa");
+        createBitMapIndex("student", "major");
+        System.out.println("Bitmap of the value of CS from the major index: " + getValueBits("student", "major", "CS"));
+        System.out.println("Bitmap of the value of 1.2 from the gpa index: " + getValueBits("student", "gpa", "1.2"));
+
+        String[] r4 = {"4", "stud4", "CS", "9", "1.2"};
         insert("student", r4);
         String[] r5 = {"5", "stud5", "BI", "4", "3.5"};
         insert("student", r5);
-        System.out.println("Output of selecting the whole table content:");
-        ArrayList<String[]> result1 = select("student");
+        System.out.println("After new insertions:");
+        System.out.println("Bitmap of the value of CS from the major index: " + getValueBits("student", "major", "CS"));
+        System.out.println("Bitmap of the value of 1.2 from the gpa index: " + getValueBits("student", "gpa", "1.2"));
+
+        ArrayList<String[]> result1 = selectIndex("student", new String[]{"major", "gpa"}, new String[]{"CS", "1.2"});
         for (String[] array : result1)
         {
-            for (String str : array)
-            {
-                System.out.print(str + " ");
-            }
+            for (String str : array) System.out.print(str + " ");
             System.out.println();
         }
-        System.out.println("--------------------------------");
-        System.out.println("Output of selecting the output by position:");
-        ArrayList<String[]> result2 = select("student", 1, 1);
-        for (String[] array : result2)
-        {
-            for (String str : array)
-            {
-                System.out.print(str + " ");
-            }
-            System.out.println();
-        }
-        System.out.println("--------------------------------");
-        System.out.println("Output of selecting the output by column condition:");
-        ArrayList<String[]> result3 = select("student", new String[]{"gpa"}, new String[]{"1.2"});
-        for (String[] array : result3)
-        {
-            for (String str : array)
-            {
-                System.out.print(str + " ");
-            }
-            System.out.println();
-        }
-        System.out.println("--------------------------------");
-        System.out.println("Full Trace of the table:");
+        System.out.println("Last trace: " + getLastTrace("student"));
         System.out.println(getFullTrace("student"));
-        System.out.println("--------------------------------");
-        System.out.println("Last Trace of the table:");
-        System.out.println(getLastTrace("student"));
-        System.out.println("--------------------------------");
-        System.out.println("The trace of the Tables Folder:");
-        System.out.println(FileManager.trace());
         FileManager.reset();
-        System.out.println("--------------------------------");
-        System.out.println("The trace of the Tables Folder after resetting:");
-        System.out.println(FileManager.trace());
     }
 }
